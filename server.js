@@ -1,11 +1,26 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
-const { execSync } = require("child_process");
+const { execSync, execFileSync } = require("child_process");
+function pgq(info, flags, sql){ return execFileSync("docker", ["exec","-i",info.container,"psql","-U",info.user,"-d",info.db].concat(flags.split(" ").filter(Boolean),["-c",sql])); }
 const { DatabaseSync } = require("node:sqlite");
 
 const PORT = 8082;
-const MASTER_PASSWORD = "Santi1410Mela";
+const MASTER_PASSWORD = process.env.MASTER_PASSWORD || "";
+const crypto = require("crypto");
+
+function loadEnvValue(filePath, key) {
+  try {
+    const lines = fs.readFileSync(filePath, "utf8").split("\n");
+    for (const line of lines) {
+      if (line.startsWith(key + "=")) return line.slice(key.length + 1).trim();
+    }
+  } catch {}
+  return "";
+}
+
+const DB_SESSION_TOKEN = process.env.DB_SESSION_TOKEN || loadEnvValue("/etc/auraflow/db_hub.env", "DB_SESSION_TOKEN") || crypto.randomBytes(32).toString("hex");
+const SUPER_PANEL_TOKEN = process.env.SUPER_TOKEN || loadEnvValue("/etc/auraflow/super_panel.env", "SUPER_TOKEN");
 
 const DATABASES = {
   app: {
@@ -107,17 +122,6 @@ const DATABASES = {
     badge: "Email IA",
     color: "teal"
   },
-  pg_n8n: {
-    id: "pg_n8n",
-    name: "PostgreSQL: n8n Workflow Automation",
-    type: "postgres",
-    container: "n8n-db",
-    user: "n8n",
-    db: "n8n",
-    desc: "Workflows automatizados, ejecuciones de n8n y credenciales.",
-    badge: "PostgreSQL 16",
-    color: "violet"
-  },
   pg_umami: {
     id: "pg_umami",
     name: "PostgreSQL: Umami Web Analytics",
@@ -156,7 +160,7 @@ function parseJsonBody(req) {
 function sendJson(res, statusCode, data) {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Origin": "https://db.auraflowtech.lat",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization, Cookie",
   });
@@ -166,8 +170,15 @@ function sendJson(res, statusCode, data) {
 function checkAuth(req) {
   const cookieHeader = req.headers.cookie || "";
 
-  // 1. Check local session cookie
-  if (cookieHeader.includes("af_db_session=santi_admin_auth_2026")) {
+  // 1. Check rotated local session cookie
+  const localMatch = cookieHeader.match(/(?:^|;\s*)af_db_session=([^;]+)/);
+  if (localMatch && localMatch[1] === DB_SESSION_TOKEN) {
+    return true;
+  }
+
+  // 1b. Check Super Panel master cookie
+  const superMatch = cookieHeader.match(/(?:^|;\s*)aura_super_auth=([^;]+)/);
+  if (SUPER_PANEL_TOKEN && superMatch && superMatch[1] === SUPER_PANEL_TOKEN) {
     return true;
   }
 
@@ -193,7 +204,7 @@ function checkAuth(req) {
 const server = http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
-      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Origin": "https://db.auraflowtech.lat",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization, Cookie",
     });
@@ -216,7 +227,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && pathname === "/api/auth/login") {
     const body = await parseJsonBody(req);
     if (body.password === MASTER_PASSWORD) {
-      res.setHeader("Set-Cookie", "af_db_session=santi_admin_auth_2026; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400");
+      res.setHeader("Set-Cookie", `af_db_session=${DB_SESSION_TOKEN}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400`);
       return sendJson(res, 200, { ok: true, user: "Ing. Santiago Delgado Leiva" });
     }
     return sendJson(res, 401, { error: "Contraseña incorrecta." });
@@ -263,7 +274,7 @@ const server = http.createServer(async (req, res) => {
         }
       } else if (dbInfo.type === "postgres") {
         try {
-          const out = execSync(`docker exec -i ${dbInfo.container} psql -U ${dbInfo.user} -d ${dbInfo.db} -t -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public';"`).toString().trim();
+          const out = pgq(dbInfo, "-t", `SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public';`).toString().trim();
           tableCount = parseInt(out, 10) || 0;
           sizeBytes = 1024 * 1024 * 15; // aprox
         } catch (e) {
@@ -315,12 +326,12 @@ const server = http.createServer(async (req, res) => {
       }
     } else if (dbInfo.type === "postgres") {
       try {
-        const out = execSync(`docker exec -i ${dbInfo.container} psql -U ${dbInfo.user} -d ${dbInfo.db} -t -A -c "SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name;"`).toString().trim();
+        const out = pgq(dbInfo, "-t -A", `SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name;`).toString().trim();
         const tableNames = out.split("\n").filter(Boolean);
         const result = tableNames.map((t) => {
           let count = 0;
           try {
-            const countOut = execSync(`docker exec -i ${dbInfo.container} psql -U ${dbInfo.user} -d ${dbInfo.db} -t -A -c "SELECT count(*) FROM \\"${t}\\";"`).toString().trim();
+            const countOut = pgq(dbInfo, "-t -A", `SELECT count(*) FROM "${t}";`).toString().trim();
             count = parseInt(countOut, 10) || 0;
           } catch (e) {}
           return { name: t, count, columns: [] };
@@ -337,6 +348,7 @@ const server = http.createServer(async (req, res) => {
     const parts = pathname.split("/");
     const dbKey = parts[3];
     const tableName = decodeURIComponent(parts[5]);
+    if (!/^[A-Za-z0-9_.-]+$/.test(tableName)) return sendJson(res, 400, { error: "invalid table name" });
     const dbInfo = DATABASES[dbKey];
     if (!dbInfo) return sendJson(res, 404, { error: "Base de datos no encontrada." });
 
@@ -366,10 +378,10 @@ const server = http.createServer(async (req, res) => {
       }
     } else if (dbInfo.type === "postgres") {
       try {
-        const countOut = execSync(`docker exec -i ${dbInfo.container} psql -U ${dbInfo.user} -d ${dbInfo.db} -t -A -c "SELECT count(*) FROM \\"${tableName}\\";"`).toString().trim();
+        const countOut = pgq(dbInfo, "-t -A", `SELECT count(*) FROM "${tableName}";`).toString().trim();
         const total = parseInt(countOut, 10) || 0;
 
-        const jsonOut = execSync(`docker exec -i ${dbInfo.container} psql -U ${dbInfo.user} -d ${dbInfo.db} -t -A -c "SELECT json_agg(t) FROM (SELECT * FROM \\"${tableName}\\" LIMIT ${limit} OFFSET ${offset}) t;"`).toString().trim();
+        const jsonOut = pgq(dbInfo, "-t -A", `SELECT json_agg(t) FROM (SELECT * FROM "${tableName}" LIMIT ${limit} OFFSET ${offset}) t;`).toString().trim();
         let rows = [];
         try {
           rows = JSON.parse(jsonOut) || [];
@@ -421,8 +433,8 @@ const server = http.createServer(async (req, res) => {
       }
     } else if (dbInfo.type === "postgres") {
       try {
-        const safeSql = sql.replace(/"/g, '\\"');
-        const jsonOut = execSync(`docker exec -i ${dbInfo.container} psql -U ${dbInfo.user} -d ${dbInfo.db} -t -A -c "SELECT json_agg(t) FROM (${safeSql}) t;"`).toString().trim();
+        const safeSql = sql;
+        const jsonOut = pgq(dbInfo, "-t -A", `SELECT json_agg(t) FROM (${safeSql}) t;`).toString().trim();
         const elapsedMs = Date.now() - startTime;
         let rows = [];
         try { rows = JSON.parse(jsonOut) || []; } catch (e) {}
